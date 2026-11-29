@@ -240,7 +240,7 @@ export const TEX_MAX_DIM = 512;
 export const IMG_MAX_DIM = 2048;
 
 export const DURATION_FRAMES_MIN = 1;
-export const DURATION_FRAMES_MAX = 216_000; // 2 hours at 30 fps
+export const DURATION_FRAMES_MAX = 5_184_000; // 24 hours at 60 fps
 
 export const GRID_PRODUCT_MAX = 4096;
 
@@ -652,7 +652,7 @@ export function parseSidecar(input: unknown): ParseResult {
       diag(
         "sidecar.durationFrames.outOfRange",
         "/durationFrames",
-        `\`durationFrames\` must be in ${DURATION_FRAMES_MIN}..${DURATION_FRAMES_MAX} (2 hours at 30fps); got ${input.durationFrames}`,
+        `\`durationFrames\` must be in ${DURATION_FRAMES_MIN}..${DURATION_FRAMES_MAX} (24 hours at 60fps); got ${input.durationFrames}`,
       ),
     );
   } else {

@@ -76,7 +76,7 @@ const VECTORS: readonly { name: string; bytes: Uint8Array }[] = [
 
 
 
-type Row = { name: string; bytes: number } & Record<HashAlgorithm, string>;
+type Row = { name: string; bytes: number } & Record<Exclude<HashAlgorithm, "none">, string>;
 
 const rows: Row[] = VECTORS.map((v) => ({
   name: v.name,

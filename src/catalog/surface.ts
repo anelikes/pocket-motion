@@ -351,7 +351,7 @@ export const SURFACE: readonly CapabilityRow[] = [
     key: "durationFrames",
     required: true,
     defaultValue: null,
-    constraint: `integer ${DURATION_FRAMES_MIN}..${DURATION_FRAMES_MAX} (2 hours at 30 fps)`,
+    constraint: `integer ${DURATION_FRAMES_MIN}..${DURATION_FRAMES_MAX} (24 hours at 60 fps)`,
     source: "src/manifest/sidecar.ts:356",
     verification: "probed",
     diagnostics: [

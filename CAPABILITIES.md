@@ -19,7 +19,7 @@ frame, own no diagnostics, and are probed by handing `findingsFor` a geometry co
 | key | required | default | constraint | source | verified |
 |---|---|---|---|---|---|
 | motion | yes | — | must be exactly 1; a non-object sidecar is rejected here too | src/manifest/sidecar.ts:338 | probed |
-| durationFrames | yes | — | integer 1..216000 (2 hours at 30 fps) | src/manifest/sidecar.ts:356 | probed |
+| durationFrames | yes | — | integer 1..5184000 (24 hours at 60 fps) | src/manifest/sidecar.ts:356 | probed |
 | fps | yes | — | integer that divides 60 exactly (1,2,3,4,5,6,10,12,15,20,30,60) | src/manifest/sidecar.ts:389 | probed |
 | supersample | no | 1 | one of 1, 2, 4; default 1 when absent | src/manifest/sidecar.ts:419 | probed |
 | shutter | no | — | object with `angle` and `samples`; every frame is then an EXPOSURE — the integer average of `samples` renders across `angle`/360 of the frame, centred on its tick (patches/0034). Absent means no shutter, and the parser fills in nothing, so identity moves only for a composition that declares one. Part of input identity; there is no CLI flag | src/manifest/sidecar.ts:852 | probed |

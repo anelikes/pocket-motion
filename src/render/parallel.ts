@@ -19,6 +19,7 @@
 
 import { FrameHashSequence, type FrameHash } from "./hash.ts";
 import type { RenderOptions } from "./render.ts";
+import type { WorkerFootageBind, WorkerStillBind } from "./parallel-worker.ts";
 import { fileURLToPath } from "node:url";
 
 export interface ParallelRenderOptions
@@ -27,6 +28,14 @@ export interface ParallelRenderOptions
   readonly workers?: number;
   /** Directory for per-worker segments. Defaults to a temp dir beside the output. */
   readonly scratchDir?: string;
+  /** Pre-ingested footage tracks bound inside each worker. */
+  readonly footageBinds?: readonly WorkerFootageBind[];
+  /** Streaming still-image slide layers bound inside each worker. */
+  readonly stillBinds?: readonly WorkerStillBind[];
+  /** Aggregate progress callback across all workers (fires every ~progressEvery frames). */
+  readonly onProgress?: (renderedFrames: number, totalFrames: number) => void;
+  /** Per-worker progress reporting stride (default 30 frames when onProgress is set). */
+  readonly progressEvery?: number;
 }
 
 export interface ParallelRenderResult {
@@ -74,9 +83,19 @@ export async function renderParallel(
   const scratch = options.scratchDir ?? `${options.outputPath ?? "/tmp/motion"}.parts`;
   await Bun.$`mkdir -p ${scratch}`.quiet();
 
+  const workerDone = new Array<number>(ranges.length).fill(0);
+  const progressEvery = options.onProgress ? (options.progressEvery ?? 30) : 0;
+
   const jobs = ranges.map(async ([start, end], i): Promise<WorkerReport> => {
     const segment = options.outputPath ? `${scratch}/part-${String(i).padStart(4, "0")}.mp4` : undefined;
-    const payload = JSON.stringify({ ...options, outputPath: segment, start, end });
+    const { onProgress: _onP, ...serializable } = options;
+    const payload = JSON.stringify({
+      ...serializable,
+      outputPath: segment,
+      start,
+      end,
+      ...(progressEvery > 0 ? { progressEvery } : {}),
+    });
     const proc = Bun.spawn(["bun", WORKER], {
       stdin: "pipe",
       stdout: "pipe",
@@ -85,9 +104,47 @@ export async function renderParallel(
     });
     proc.stdin.write(payload);
     await proc.stdin.end();
+
+    const errChunks: string[] = [];
+    const readStderr = async (): Promise<string> => {
+      if (!proc.stderr) return "";
+      const reader = proc.stderr.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let nl = buf.indexOf("\n");
+        while (nl >= 0) {
+          const line = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          if (line.startsWith("__PM_PROGRESS__")) {
+            try {
+              const p = JSON.parse(line.slice("__PM_PROGRESS__".length)) as { done?: number };
+              if (typeof p.done === "number") {
+                workerDone[i] = p.done;
+                const totalDone = workerDone.reduce((a, b) => a + b, 0);
+                options.onProgress?.(totalDone, options.durationFrames);
+              }
+            } catch {
+              // ignore malformed progress marker
+            }
+          } else if (line.length > 0) {
+            errChunks.push(line);
+          }
+          nl = buf.indexOf("\n");
+        }
+      }
+      if (buf.trim().length > 0 && !buf.startsWith("__PM_PROGRESS__")) {
+        errChunks.push(buf.trim());
+      }
+      return errChunks.join("\n");
+    };
+
     const [out, err, code] = await Promise.all([
       new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
+      readStderr(),
       proc.exited,
     ]);
     if (code !== 0) {
@@ -98,10 +155,12 @@ export async function renderParallel(
 
   const reports = (await Promise.all(jobs)).sort((a, b) => a.start - b.start);
 
-  const seq = new FrameHashSequence();
+  const seq = new FrameHashSequence(options.hashAlgorithm);
   const hashes: FrameHash[] = [];
-  for (const r of reports) hashes.push(...r.hashes);
-  for (const h of hashes) seq.pushHash(h);
+  if (options.hashAlgorithm !== "none") {
+    for (const r of reports) hashes.push(...r.hashes);
+    for (const h of hashes) seq.pushHash(h);
+  }
 
   if (options.outputPath) {
     const list = `${scratch}/concat.txt`;

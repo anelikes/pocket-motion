@@ -1,0 +1,771 @@
+From: Hajibang Engine Upgrade <engine@hajibang.com>
+Subject: [PATCH 0041] style table v3 (u32 animation frames, u16 segment count)
+
+pocket-motion-only: handheld upstream targets animate short UI transitions that fit u16 frames (18 min @ 60Hz) and u8 segment counts (255); long-form motion-graphics videos (30-120+ min @ 60Hz, hundreds of keyframes per track) need u32 frame offsets and u16 segment counts.
+
+Keep STYLE_VERSION = 2 for compact tables whose fields all fit u16/u8 (byte-identical for every existing composition), and automatically emit STYLE_VERSION_WIDE = 3 when any animation exceeds v2 limits. StyleTable::parse accepts both v2 and v3, and anim::sample_track / shutter::within_iteration switch to O(log K) binary search over sorted segments.
+
+diff --git a/contracts/spec/gen-rust.ts b/contracts/spec/gen-rust.ts
+index 4f66be0f..f41f467b 100644
+--- a/contracts/spec/gen-rust.ts
++++ b/contracts/spec/gen-rust.ts
+@@ -82,9 +82,11 @@ import {
+   ANIMATABLE,
+   ANIM_BEZIER_EXTRA_SIZE,
+   ANIM_ENTRY_HEADER_SIZE,
++  ANIM_V3_ENTRY_HEADER_SIZE,
+   ANIM_FILL_BACKWARDS,
+   ANIM_FILL_FORWARDS,
+   ANIM_SEGMENT_SIZE,
++  ANIM_V3_SEGMENT_SIZE,
+   BTN,
+   IMG_FLAG_LINEAR,
+   IMG_FLAG_RLE,
+@@ -136,6 +138,7 @@ import {
+   STYLE_VARIANT_BASE,
+   STYLE_VARIANT_FOCUS,
+   STYLE_VERSION,
++  STYLE_VERSION_WIDE,
+   STREAM_ARING_MAGIC,
+   STREAM_ARING_OFF,
+   STREAM_CHUNK_HEADER_SIZE,
+@@ -448,6 +451,7 @@ export function generateRust(): string {
+   put("pub mod style_table {");
+   put(`    pub const MAGIC: u32 = ${hex(STYLE_MAGIC)}; // 'DCST' LE`);
+   put(`    pub const VERSION: u16 = ${STYLE_VERSION};`);
++  put(`    pub const VERSION_WIDE: u16 = ${STYLE_VERSION_WIDE};`);
+   put(`    pub const HEADER_SIZE: usize = ${STYLE_HEADER_SIZE};`);
+   put(`    pub const TRANSITION_SIZE: usize = ${STYLE_TRANSITION_SIZE};`);
+   put(`    pub const PROP_RECORD_SIZE: usize = ${STYLE_PROP_RECORD_SIZE};`);
+@@ -457,7 +461,9 @@ export function generateRust(): string {
+   put(`    pub const HAS_TRANSITION: u8 = ${STYLE_HAS_TRANSITION};`);
+   put(`    pub const HAS_ANIMATION: u8 = ${STYLE_HAS_ANIMATION};`);
+   put(`    pub const ANIM_ENTRY_HEADER_SIZE: usize = ${ANIM_ENTRY_HEADER_SIZE};`);
++  put(`    pub const ANIM_V3_ENTRY_HEADER_SIZE: usize = ${ANIM_V3_ENTRY_HEADER_SIZE};`);
+   put(`    pub const ANIM_SEGMENT_SIZE: usize = ${ANIM_SEGMENT_SIZE};`);
++  put(`    pub const ANIM_V3_SEGMENT_SIZE: usize = ${ANIM_V3_SEGMENT_SIZE};`);
+   put(`    pub const ANIM_BEZIER_EXTRA_SIZE: usize = ${ANIM_BEZIER_EXTRA_SIZE};`);
+   put(`    pub const ANIM_FILL_BACKWARDS: u8 = ${ANIM_FILL_BACKWARDS};`);
+   put(`    pub const ANIM_FILL_FORWARDS: u8 = ${ANIM_FILL_FORWARDS};`);
+diff --git a/contracts/spec/spec.ts b/contracts/spec/spec.ts
+index 15bb1654..83fa29f7 100644
+--- a/contracts/spec/spec.ts
++++ b/contracts/spec/spec.ts
+@@ -1161,6 +1161,8 @@ export const MAX_FONT_SLOTS = 128;
+ 
+ export const STYLE_MAGIC = 0x54534344; // 'DCST' LE
+ export const STYLE_VERSION = 2;
++/** Wide style table (v3): u32 loopFrames/delayFrames/periodFrames/t0/t1 and u16 segCount. */
++export const STYLE_VERSION_WIDE = 3;
+ export const STYLE_HEADER_SIZE = 12;
+ export const STYLE_TRANSITION_SIZE = 12;
+ export const STYLE_PROP_RECORD_SIZE = 6;
+@@ -1172,7 +1174,9 @@ export const STYLE_HAS_TRANSITION = 1 << 3;
+ export const STYLE_HAS_ANIMATION = 1 << 4;
+ 
+ export const ANIM_ENTRY_HEADER_SIZE = 8;
++export const ANIM_V3_ENTRY_HEADER_SIZE = 12;
+ export const ANIM_SEGMENT_SIZE = 14;
++export const ANIM_V3_SEGMENT_SIZE = 18;
+ export const ANIM_BEZIER_EXTRA_SIZE = 16;
+ export const ANIM_FILL_BACKWARDS = 1 << 0;
+ export const ANIM_FILL_FORWARDS = 1 << 1;
+@@ -1261,17 +1265,46 @@ export function abgr(r: number, g: number, b: number, a = 255): number {
+ }
+ 
+ /** Byte size of one baked segment (bezier params ride inline). */
+-function segmentSize(seg: AnimSegment): number {
+-  return ANIM_SEGMENT_SIZE + (seg.easing === ENUMS.Easing.CubicBezier ? ANIM_BEZIER_EXTRA_SIZE : 0);
++function segmentSize(seg: AnimSegment, wide = false): number {
++  const base = wide ? ANIM_V3_SEGMENT_SIZE : ANIM_SEGMENT_SIZE;
++  return base + (seg.easing === ENUMS.Easing.CubicBezier ? ANIM_BEZIER_EXTRA_SIZE : 0);
+ }
+ 
+-/** Encode a style table (+ baked animation timelines) to styles.bin bytes. */
++/** Whether any animation block requires STYLE_VERSION_WIDE (u32 frames / u16 segCount). */
++function needsWideStyleTable(
++  styles: readonly StyleRecord[],
++  anims: readonly AnimTimeline[],
++): boolean {
++  for (const s of styles) {
++    if (s.animation && s.animation.loopFrames > 0xffff) return true;
++  }
++  for (const a of anims) {
++    if (a.delayFrames > 0xffff || a.periodFrames > 0xffff) return true;
++    for (const t of a.tracks) {
++      if (t.segments.length > 0xff) return true;
++      for (const seg of t.segments) {
++        if (seg.t0 > 0xffff || seg.t1 > 0xffff) return true;
++      }
++    }
++  }
++  return false;
++}
++
++/** Encode a style table (+ baked animation timelines) to styles.bin bytes.
++ *  Emits v2 whenever every field fits v2 (byte-identical for short films), and
++ *  automatically upgrades to v3 (u32 frame indices, u16 segCount) otherwise. */
+ export function encodeStyleTable(
+   styles: readonly StyleRecord[],
+   anims: readonly AnimTimeline[] = [],
+ ): Uint8Array {
+   if (styles.length > 0xffff) throw new Error("styles.bin: too many styles");
+   if (anims.length > 0xffff) throw new Error("styles.bin: too many animations");
++  const wide = needsWideStyleTable(styles, anims);
++  const version = wide ? STYLE_VERSION_WIDE : STYLE_VERSION;
++  const maxSegs = wide ? 0xffff : 0xff;
++  const animHeaderSize = wide ? ANIM_V3_ENTRY_HEADER_SIZE : ANIM_ENTRY_HEADER_SIZE;
++  const trackHeaderSize = wide ? 3 : 2;
++  const styleAnimHeaderSize = wide ? 5 : 3;
+   // size pass
+   let size = STYLE_HEADER_SIZE;
+   for (const s of styles) {
+@@ -1281,7 +1314,7 @@ export function encodeStyleTable(
+       if (s.animation.anims.length === 0 || s.animation.anims.length > 0xff) {
+         throw new Error("styles.bin: animation block needs 1..255 anim refs");
+       }
+-      size += 3 + s.animation.anims.length * 2;
++      size += styleAnimHeaderSize + s.animation.anims.length * 2;
+     }
+     for (const v of [s.base, s.focus, s.active]) {
+       if (!v) continue;
+@@ -1291,19 +1324,19 @@ export function encodeStyleTable(
+   }
+   for (const a of anims) {
+     if (a.tracks.length > 0xff) throw new Error("styles.bin: >255 tracks in an animation");
+-    size += ANIM_ENTRY_HEADER_SIZE;
++    size += animHeaderSize;
+     for (const t of a.tracks) {
+-      if (t.segments.length === 0 || t.segments.length > 0xff) {
+-        throw new Error("styles.bin: animation track needs 1..255 segments");
++      if (t.segments.length === 0 || t.segments.length > maxSegs) {
++        throw new Error(`styles.bin: animation track needs 1..${maxSegs} segments`);
+       }
+-      size += 2;
+-      for (const seg of t.segments) size += segmentSize(seg);
++      size += trackHeaderSize;
++      for (const seg of t.segments) size += segmentSize(seg, wide);
+     }
+   }
+   const out = new Uint8Array(size);
+   const dv = new DataView(out.buffer);
+   dv.setUint32(0, STYLE_MAGIC, true);
+-  dv.setUint16(4, STYLE_VERSION, true);
++  dv.setUint16(4, version, true);
+   dv.setUint16(6, styles.length, true);
+   dv.setUint16(8, anims.length, true);
+   // off 10 reserved, already 0
+@@ -1326,8 +1359,13 @@ export function encodeStyleTable(
+     }
+     if (s.animation) {
+       out[o] = s.animation.anims.length;
+-      dv.setUint16(o + 1, s.animation.loopFrames, true);
+-      o += 3;
++      if (wide) {
++        dv.setUint32(o + 1, s.animation.loopFrames >>> 0, true);
++        o += 5;
++      } else {
++        dv.setUint16(o + 1, s.animation.loopFrames, true);
++        o += 3;
++      }
+       for (const id of s.animation.anims) {
+         if (id < 0 || id >= anims.length) throw new Error(`styles.bin: bad anim id ${id}`);
+         dv.setUint16(o, id, true);
+@@ -1346,24 +1384,48 @@ export function encodeStyleTable(
+     }
+   }
+   for (const a of anims) {
+-    dv.setUint16(o, a.delayFrames, true);
+-    dv.setUint16(o + 2, a.periodFrames, true);
+-    dv.setUint16(o + 4, a.iterations, true);
+-    out[o + 6] = a.fill & 0xff;
+-    out[o + 7] = a.tracks.length;
+-    o += ANIM_ENTRY_HEADER_SIZE;
++    if (wide) {
++      dv.setUint32(o, a.delayFrames >>> 0, true);
++      dv.setUint32(o + 4, a.periodFrames >>> 0, true);
++      dv.setUint16(o + 8, a.iterations, true);
++      out[o + 10] = a.fill & 0xff;
++      out[o + 11] = a.tracks.length;
++      o += ANIM_V3_ENTRY_HEADER_SIZE;
++    } else {
++      dv.setUint16(o, a.delayFrames, true);
++      dv.setUint16(o + 2, a.periodFrames, true);
++      dv.setUint16(o + 4, a.iterations, true);
++      out[o + 6] = a.fill & 0xff;
++      out[o + 7] = a.tracks.length;
++      o += ANIM_ENTRY_HEADER_SIZE;
++    }
+     for (const t of a.tracks) {
+       out[o] = t.prop & 0xff;
+-      out[o + 1] = t.segments.length;
+-      o += 2;
++      if (wide) {
++        dv.setUint16(o + 1, t.segments.length, true);
++        o += 3;
++      } else {
++        out[o + 1] = t.segments.length;
++        o += 2;
++      }
+       for (const seg of t.segments) {
+-        dv.setUint16(o, seg.t0, true);
+-        dv.setUint16(o + 2, seg.t1, true);
+-        dv.setUint32(o + 4, seg.from >>> 0, true);
+-        dv.setUint32(o + 8, seg.to >>> 0, true);
+-        out[o + 12] = seg.easing & 0xff;
+-        out[o + 13] = 0;
+-        o += ANIM_SEGMENT_SIZE;
++        if (wide) {
++          dv.setUint32(o, seg.t0 >>> 0, true);
++          dv.setUint32(o + 4, seg.t1 >>> 0, true);
++          dv.setUint32(o + 8, seg.from >>> 0, true);
++          dv.setUint32(o + 12, seg.to >>> 0, true);
++          out[o + 16] = seg.easing & 0xff;
++          out[o + 17] = 0;
++          o += ANIM_V3_SEGMENT_SIZE;
++        } else {
++          dv.setUint16(o, seg.t0, true);
++          dv.setUint16(o + 2, seg.t1, true);
++          dv.setUint32(o + 4, seg.from >>> 0, true);
++          dv.setUint32(o + 8, seg.to >>> 0, true);
++          out[o + 12] = seg.easing & 0xff;
++          out[o + 13] = 0;
++          o += ANIM_SEGMENT_SIZE;
++        }
+         if (seg.easing === ENUMS.Easing.CubicBezier) {
+           const bz = seg.bezier;
+           if (!bz) throw new Error("styles.bin: CubicBezier segment without params");
+@@ -1381,11 +1443,15 @@ export interface DecodedStyleTable {
+   anims: AnimTimeline[];
+ }
+ 
+-/** Decode styles.bin (round-trips encodeStyleTable; used by tests). */
++/** Decode styles.bin (round-trips encodeStyleTable for v2 and v3; used by tests). */
+ export function decodeStyleTable(bytes: Uint8Array): DecodedStyleTable {
+   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+   if (dv.getUint32(0, true) !== STYLE_MAGIC) throw new Error("styles.bin: bad magic");
+-  if (dv.getUint16(4, true) !== STYLE_VERSION) throw new Error("styles.bin: bad version");
++  const version = dv.getUint16(4, true);
++  if (version !== STYLE_VERSION && version !== STYLE_VERSION_WIDE) {
++    throw new Error("styles.bin: bad version");
++  }
++  const wide = version === STYLE_VERSION_WIDE;
+   const count = dv.getUint16(6, true);
+   const animCount = dv.getUint16(8, true);
+   const styles: StyleRecord[] = [];
+@@ -1404,8 +1470,14 @@ export function decodeStyleTable(bytes: Uint8Array): DecodedStyleTable {
+     }
+     if (flags & STYLE_HAS_ANIMATION) {
+       const n = bytes[o];
+-      const loopFrames = dv.getUint16(o + 1, true);
+-      o += 3;
++      let loopFrames: number;
++      if (wide) {
++        loopFrames = dv.getUint32(o + 1, true);
++        o += 5;
++      } else {
++        loopFrames = dv.getUint16(o + 1, true);
++        o += 3;
++      }
+       const ids: number[] = [];
+       for (let j = 0; j < n; j++) {
+         ids.push(dv.getUint16(o, true));
+@@ -1430,29 +1502,65 @@ export function decodeStyleTable(bytes: Uint8Array): DecodedStyleTable {
+   }
+   const anims: AnimTimeline[] = [];
+   for (let i = 0; i < animCount; i++) {
++    let delayFrames: number;
++    let periodFrames: number;
++    let iterations: number;
++    let fill: number;
++    let trackCount: number;
++    if (wide) {
++      delayFrames = dv.getUint32(o, true);
++      periodFrames = dv.getUint32(o + 4, true);
++      iterations = dv.getUint16(o + 8, true);
++      fill = bytes[o + 10];
++      trackCount = bytes[o + 11];
++      o += ANIM_V3_ENTRY_HEADER_SIZE;
++    } else {
++      delayFrames = dv.getUint16(o, true);
++      periodFrames = dv.getUint16(o + 2, true);
++      iterations = dv.getUint16(o + 4, true);
++      fill = bytes[o + 6];
++      trackCount = bytes[o + 7];
++      o += ANIM_ENTRY_HEADER_SIZE;
++    }
+     const a: AnimTimeline = {
+-      delayFrames: dv.getUint16(o, true),
+-      periodFrames: dv.getUint16(o + 2, true),
+-      iterations: dv.getUint16(o + 4, true),
+-      fill: bytes[o + 6],
++      delayFrames,
++      periodFrames,
++      iterations,
++      fill,
+       tracks: [],
+     };
+-    const trackCount = bytes[o + 7];
+-    o += ANIM_ENTRY_HEADER_SIZE;
+     for (let t = 0; t < trackCount; t++) {
+       const prop = bytes[o];
+-      const segCount = bytes[o + 1];
+-      o += 2;
++      let segCount: number;
++      if (wide) {
++        segCount = dv.getUint16(o + 1, true);
++        o += 3;
++      } else {
++        segCount = bytes[o + 1];
++        o += 2;
++      }
+       const segments: AnimSegment[] = [];
+       for (let sIdx = 0; sIdx < segCount; sIdx++) {
+-        const seg: AnimSegment = {
+-          t0: dv.getUint16(o, true),
+-          t1: dv.getUint16(o + 2, true),
+-          from: dv.getUint32(o + 4, true),
+-          to: dv.getUint32(o + 8, true),
+-          easing: bytes[o + 12],
+-        };
+-        o += ANIM_SEGMENT_SIZE;
++        let seg: AnimSegment;
++        if (wide) {
++          seg = {
++            t0: dv.getUint32(o, true),
++            t1: dv.getUint32(o + 4, true),
++            from: dv.getUint32(o + 8, true),
++            to: dv.getUint32(o + 12, true),
++            easing: bytes[o + 16],
++          };
++          o += ANIM_V3_SEGMENT_SIZE;
++        } else {
++          seg = {
++            t0: dv.getUint16(o, true),
++            t1: dv.getUint16(o + 2, true),
++            from: dv.getUint32(o + 4, true),
++            to: dv.getUint32(o + 8, true),
++            easing: bytes[o + 12],
++          };
++          o += ANIM_SEGMENT_SIZE;
++        }
+         if (seg.easing === ENUMS.Easing.CubicBezier) {
+           seg.bezier = [
+             bitsF32(dv.getUint32(o, true)),
+diff --git a/engine/core/src/anim.rs b/engine/core/src/anim.rs
+index 220f0997..375877da 100644
+--- a/engine/core/src/anim.rs
++++ b/engine/core/src/anim.rs
+@@ -156,28 +156,27 @@ pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
+ /// Sample one baked timeline track at `lt` frames into the iteration.
+ /// Holds segments[0].from before the first segment, the previous segment's
+ /// `to` in gaps, and last.to at/after the final segment end.
++/// Uses O(log K) binary search over sorted non-overlapping segments so wide
++/// v3 tracks with thousands of segments stay O(1)-fast per frame.
+ pub fn sample_track(track: &crate::style::TimelineTrack, lt: u32, is_color: bool) -> u32 {
+     let segs = &track.segments;
+-    let mut value = segs[0].from;
+-    for seg in segs.iter() {
+-        if lt < seg.t0 as u32 {
+-            break;
+-        }
+-        if lt >= seg.t1 as u32 {
+-            value = seg.to;
+-            continue;
+-        }
+-        let t = (lt - seg.t0 as u32) as f32 / (seg.t1 - seg.t0) as f32;
+-        const BEZIER: u8 = spec::Easing::CubicBezier as u8;
+-        let f = if seg.easing == BEZIER {
+-            let [x1, y1, x2, y2] = seg.bezier;
+-            cubic_bezier(x1, y1, x2, y2, t)
+-        } else {
+-            ease(seg.easing, t)
+-        };
+-        return interp(seg.from, seg.to, f, is_color);
++    let idx = segs.partition_point(|seg| seg.t0 <= lt);
++    if idx == 0 {
++        return segs[0].from;
++    }
++    let seg = &segs[idx - 1];
++    if lt >= seg.t1 {
++        return seg.to;
+     }
+-    value
++    let t = (lt - seg.t0) as f32 / (seg.t1 - seg.t0) as f32;
++    const BEZIER: u8 = spec::Easing::CubicBezier as u8;
++    let f = if seg.easing == BEZIER {
++        let [x1, y1, x2, y2] = seg.bezier;
++        cubic_bezier(x1, y1, x2, y2, t)
++    } else {
++        ease(seg.easing, t)
++    };
++    interp(seg.from, seg.to, f, is_color)
+ }
+ 
+ /// Interpolate between two raw payloads by eased progress `f` (may exceed
+diff --git a/engine/core/src/lib.rs b/engine/core/src/lib.rs
+index 44d51277..e6a77548 100644
+--- a/engine/core/src/lib.rs
++++ b/engine/core/src/lib.rs
+@@ -247,7 +247,7 @@ struct TimelineInst {
+     clock: u32,
+     /// Whole-choreography loop period (style-level `animate-loop-[..]`);
+     /// the clock wraps modulo this. 0 = play once.
+-    loop_frames: u16,
++    loop_frames: u32,
+ }
+ 
+ struct AuxiliarySurface {
+diff --git a/engine/core/src/shutter.rs b/engine/core/src/shutter.rs
+index 2d4499cd..78e85693 100644
+--- a/engine/core/src/shutter.rs
++++ b/engine/core/src/shutter.rs
+@@ -67,16 +67,16 @@ fn same_picture(prop: u8, a: u32, b: u32) -> bool {
+ 
+ /// The value `tick_timelines` writes for `track` when the instance's clock
+ /// reads `n` (None = the timeline does not write the prop at `n`).
+-pub fn value_at(tl: &Timeline, loop_frames: u16, track: &TimelineTrack, n: u32) -> Option<u32> {
++pub fn value_at(tl: &Timeline, loop_frames: u32, track: &TimelineTrack, n: u32) -> Option<u32> {
+     let is_color = spec::PROP_VALUE_KIND[track.prop as usize] == spec::value_kind::COLOR;
+-    let t_abs = if loop_frames > 0 { n % loop_frames as u32 } else { n };
++    let t_abs = if loop_frames > 0 { n % loop_frames } else { n };
+     let rel = t_abs as i64 - tl.delay_frames as i64;
+     let total = tl.period_frames as i64 * tl.iterations as i64;
+     if rel < 0 {
+         (tl.fill & st::ANIM_FILL_BACKWARDS != 0).then(|| anim::sample_track(track, 0, is_color))
+     } else if tl.iterations != 0 && rel >= total {
+         (tl.fill & st::ANIM_FILL_FORWARDS != 0)
+-            .then(|| anim::sample_track(track, tl.period_frames as u32, is_color))
++            .then(|| anim::sample_track(track, tl.period_frames, is_color))
+     } else {
+         let lt = (rel % tl.period_frames as i64) as u32;
+         Some(anim::sample_track(track, lt, is_color))
+@@ -89,7 +89,13 @@ pub fn value_at(tl: &Timeline, loop_frames: u16, track: &TimelineTrack, n: u32)
+ /// iteration's first.
+ fn within_iteration(track: &TimelineTrack, lt: u32, p: i64, q: i64, right: u32, wrap: bool) -> Option<u32> {
+     let prop = track.prop;
+-    let seg = track.segments.iter().find(|s| s.t0 as u32 <= lt && lt + 1 <= s.t1 as u32);
++    let idx = track.segments.partition_point(|s| s.t0 <= lt);
++    let seg = if idx > 0 {
++        let s = &track.segments[idx - 1];
++        (s.t0 <= lt && lt + 1 <= s.t1).then_some(s)
++    } else {
++        None
++    };
+     let Some(s) = seg else {
+         // A hold: constant across the interval only if the right tick holds too.
+         let v = anim::sample_track(track, lt, false);
+@@ -100,7 +106,7 @@ fn within_iteration(track: &TimelineTrack, lt: u32, p: i64, q: i64, right: u32,
+     if len < 2 {
+         return None; // no tick of the realm ever shows this segment in progress
+     }
+-    if lt + 1 == s.t1 as u32 {
++    if lt + 1 == s.t1 {
+         let continues = f32::from_bits(right) == f32::from_bits(s.to)
+             || (wrap && same_picture(prop, s.to, right));
+         if !continues {
+@@ -124,7 +130,7 @@ fn within_iteration(track: &TimelineTrack, lt: u32, p: i64, q: i64, right: u32,
+ /// Value at instance clock `m + p/q` (`m >= 0`, `0 <= p < q`) when `[m, m+1]`
+ /// is continuous; `None` when it is a jump. Outer Some(None) = not written
+ /// across the whole interval.
+-fn interval(tl: &Timeline, loop_frames: u16, track: &TimelineTrack, m: u32, p: i64, q: i64) -> Option<Option<u32>> {
++fn interval(tl: &Timeline, loop_frames: u32, track: &TimelineTrack, m: u32, p: i64, q: i64) -> Option<Option<u32>> {
+     let va = value_at(tl, loop_frames, track, m);
+     let vb = value_at(tl, loop_frames, track, m + 1);
+     let eq = |a: Option<u32>, b: Option<u32>| match (a, b) {
+@@ -132,11 +138,11 @@ fn interval(tl: &Timeline, loop_frames: u16, track: &TimelineTrack, m: u32, p: i
+         (Some(x), Some(y)) => f32::from_bits(x) == f32::from_bits(y),
+         _ => false,
+     };
+-    if loop_frames > 0 && (m + 1) % loop_frames as u32 == 0 {
++    if loop_frames > 0 && (m + 1) % loop_frames == 0 {
+         // The whole choreography restarts here.
+         return eq(va, vb).then_some(va);
+     }
+-    let a = if loop_frames > 0 { m % loop_frames as u32 } else { m };
++    let a = if loop_frames > 0 { m % loop_frames } else { m };
+     let rel_a = a as i64 - tl.delay_frames as i64;
+     let total = tl.period_frames as i64 * tl.iterations as i64;
+     if rel_a + 1 < 0 || (tl.iterations != 0 && rel_a >= total) {
+@@ -155,7 +161,7 @@ fn interval(tl: &Timeline, loop_frames: u16, track: &TimelineTrack, m: u32, p: i
+ /// The value the shutter samples for `track` at instance clock `tc + num/den`
+ /// (`den > 0`), where `tc` is the clock the realm last sampled. Clamped to the
+ /// tick on `tc`'s side of the first jump between the two.
+-pub fn sampled(tl: &Timeline, loop_frames: u16, track: &TimelineTrack, tc: u32, num: i64, den: i64) -> Option<u32> {
++pub fn sampled(tl: &Timeline, loop_frames: u32, track: &TimelineTrack, tc: u32, num: i64, den: i64) -> Option<u32> {
+     let at = |n: i64| value_at(tl, loop_frames, track, n as u32);
+     if num == 0 {
+         return at(tc as i64);
+diff --git a/engine/core/src/spec.rs b/engine/core/src/spec.rs
+index fc18ed9f..8b5c47b6 100644
+--- a/engine/core/src/spec.rs
++++ b/engine/core/src/spec.rs
+@@ -516,6 +516,7 @@ pub mod wire {
+ pub mod style_table {
+     pub const MAGIC: u32 = 0x54534344; // 'DCST' LE
+     pub const VERSION: u16 = 2;
++    pub const VERSION_WIDE: u16 = 3;
+     pub const HEADER_SIZE: usize = 12;
+     pub const TRANSITION_SIZE: usize = 12;
+     pub const PROP_RECORD_SIZE: usize = 6;
+@@ -525,7 +526,9 @@ pub mod style_table {
+     pub const HAS_TRANSITION: u8 = 8;
+     pub const HAS_ANIMATION: u8 = 16;
+     pub const ANIM_ENTRY_HEADER_SIZE: usize = 8;
++    pub const ANIM_V3_ENTRY_HEADER_SIZE: usize = 12;
+     pub const ANIM_SEGMENT_SIZE: usize = 14;
++    pub const ANIM_V3_SEGMENT_SIZE: usize = 18;
+     pub const ANIM_BEZIER_EXTRA_SIZE: usize = 16;
+     pub const ANIM_FILL_BACKWARDS: u8 = 1;
+     pub const ANIM_FILL_FORWARDS: u8 = 2;
+diff --git a/engine/core/src/style.rs b/engine/core/src/style.rs
+index 912890ad..f7b5fc50 100644
+--- a/engine/core/src/style.rs
++++ b/engine/core/src/style.rs
+@@ -52,7 +52,7 @@ pub struct Transition {
+ #[derive(Clone, Default)]
+ pub struct StyleAnimation {
+     /// 0 = play once (fills decide the end state).
+-    pub loop_frames: u16,
++    pub loop_frames: u32,
+     pub anims: Vec<u16>,
+ }
+ 
+@@ -69,8 +69,8 @@ pub struct StyleRecord {
+ /// One baked animation segment: `prop` goes from→to over frames [t0, t1).
+ #[derive(Clone, Copy, Debug)]
+ pub struct Segment {
+-    pub t0: u16,
+-    pub t1: u16,
++    pub t0: u32,
++    pub t1: u32,
+     pub from: u32,
+     pub to: u32,
+     /// spec::Easing ordinal (CubicBezier ⇒ `bezier` params are meaningful).
+@@ -89,8 +89,8 @@ pub struct TimelineTrack {
+ /// One baked keyframe timeline (one CSS animation shorthand entry).
+ #[derive(Clone, Debug)]
+ pub struct Timeline {
+-    pub delay_frames: u16,
+-    pub period_frames: u16,
++    pub delay_frames: u32,
++    pub period_frames: u32,
+     /// 0 = infinite.
+     pub iterations: u16,
+     /// spec::style_table::ANIM_FILL_* bits.
+@@ -110,12 +110,17 @@ impl StyleTable {
+         StyleTable { records: Vec::new(), anims: Vec::new() }
+     }
+ 
+-    /// Parse a styles.bin blob. `None` on bad magic/version/truncation.
++    /// Parse a styles.bin blob (v2 compact or v3 wide). `None` on bad magic/version/truncation.
+     pub fn parse(bytes: &[u8]) -> Option<StyleTable> {
+         use spec::style_table as st;
+-        if rd_u32(bytes, 0)? != st::MAGIC || rd_u16(bytes, 4)? != st::VERSION {
++        if rd_u32(bytes, 0)? != st::MAGIC {
+             return None;
+         }
++        let version = rd_u16(bytes, 4)?;
++        if version != st::VERSION && version != st::VERSION_WIDE {
++            return None;
++        }
++        let wide = version == st::VERSION_WIDE;
+         let count = rd_u16(bytes, 6)? as usize;
+         let anim_count = rd_u16(bytes, 8)? as usize;
+         let mut records = Vec::with_capacity(count);
+@@ -135,8 +140,15 @@ impl StyleTable {
+             }
+             if flags & st::HAS_ANIMATION != 0 {
+                 let n = *bytes.get(o)? as usize;
+-                let loop_frames = rd_u16(bytes, o + 1)?;
+-                o += 3;
++                let loop_frames = if wide {
++                    let v = rd_u32(bytes, o + 1)?;
++                    o += 5;
++                    v
++                } else {
++                    let v = rd_u16(bytes, o + 1)? as u32;
++                    o += 3;
++                    v
++                };
+                 let mut anims = Vec::with_capacity(n);
+                 for _ in 0..n {
+                     let id = rd_u16(bytes, o)?;
+@@ -176,33 +188,66 @@ impl StyleTable {
+         }
+         let mut anims = Vec::with_capacity(anim_count);
+         for _ in 0..anim_count {
+-            let delay_frames = rd_u16(bytes, o)?;
+-            let period_frames = rd_u16(bytes, o + 2)?.max(1);
+-            let iterations = rd_u16(bytes, o + 4)?;
+-            let fill = *bytes.get(o + 6)?;
+-            let track_count = *bytes.get(o + 7)? as usize;
+-            o += st::ANIM_ENTRY_HEADER_SIZE;
++            let (delay_frames, period_frames, iterations, fill, track_count) = if wide {
++                let d = rd_u32(bytes, o)?;
++                let p = rd_u32(bytes, o + 4)?.max(1);
++                let it = rd_u16(bytes, o + 8)?;
++                let fl = *bytes.get(o + 10)?;
++                let tc = *bytes.get(o + 11)? as usize;
++                o += st::ANIM_V3_ENTRY_HEADER_SIZE;
++                (d, p, it, fl, tc)
++            } else {
++                let d = rd_u16(bytes, o)? as u32;
++                let p = (rd_u16(bytes, o + 2)? as u32).max(1);
++                let it = rd_u16(bytes, o + 4)?;
++                let fl = *bytes.get(o + 6)?;
++                let tc = *bytes.get(o + 7)? as usize;
++                o += st::ANIM_ENTRY_HEADER_SIZE;
++                (d, p, it, fl, tc)
++            };
+             let mut tracks = Vec::with_capacity(track_count);
+             for _ in 0..track_count {
+                 let prop = *bytes.get(o)?;
+-                let seg_count = *bytes.get(o + 1)? as usize;
+-                o += 2;
++                let seg_count = if wide {
++                    let sc = rd_u16(bytes, o + 1)? as usize;
++                    o += 3;
++                    sc
++                } else {
++                    let sc = *bytes.get(o + 1)? as usize;
++                    o += 2;
++                    sc
++                };
+                 if seg_count == 0 || !spec::is_animatable(prop) {
+                     return None;
+                 }
+                 let mut segments = Vec::with_capacity(seg_count);
+                 for _ in 0..seg_count {
+-                    let easing = *bytes.get(o + 12)?;
+-                    let mut seg = Segment {
+-                        t0: rd_u16(bytes, o)?,
+-                        t1: rd_u16(bytes, o + 2)?,
+-                        from: rd_u32(bytes, o + 4)?,
+-                        to: rd_u32(bytes, o + 8)?,
+-                        easing,
+-                        bezier: [0.0; 4],
++                    let mut seg = if wide {
++                        let easing = *bytes.get(o + 16)?;
++                        let s = Segment {
++                            t0: rd_u32(bytes, o)?,
++                            t1: rd_u32(bytes, o + 4)?,
++                            from: rd_u32(bytes, o + 8)?,
++                            to: rd_u32(bytes, o + 12)?,
++                            easing,
++                            bezier: [0.0; 4],
++                        };
++                        o += st::ANIM_V3_SEGMENT_SIZE;
++                        s
++                    } else {
++                        let easing = *bytes.get(o + 12)?;
++                        let s = Segment {
++                            t0: rd_u16(bytes, o)? as u32,
++                            t1: rd_u16(bytes, o + 2)? as u32,
++                            from: rd_u32(bytes, o + 4)?,
++                            to: rd_u32(bytes, o + 8)?,
++                            easing,
++                            bezier: [0.0; 4],
++                        };
++                        o += st::ANIM_SEGMENT_SIZE;
++                        s
+                     };
+-                    o += st::ANIM_SEGMENT_SIZE;
+-                    if easing == spec::Easing::CubicBezier as u8 {
++                    if seg.easing == spec::Easing::CubicBezier as u8 {
+                         for i in 0..4 {
+                             seg.bezier[i] = f32::from_bits(rd_u32(bytes, o + i * 4)?);
+                         }
+diff --git a/engine/core/src/tests.rs b/engine/core/src/tests.rs
+index 589539ed..4183781e 100644
+--- a/engine/core/src/tests.rs
++++ b/engine/core/src/tests.rs
+@@ -7450,3 +7450,63 @@ fn shutter_value_at_is_tick_timelines() {
+         assert_eq!(tx(&ui, n).to_bits(), expect.to_bits(), "clock {c}");
+     }
+ }
++
++#[test]
++fn style_table_v3_wide_u32_frames_and_u16_segments() {
++    use crate::spec::style_table as st;
++    // Build a v3 style table with period_frames = 120_000 (> u16::MAX, 33.3 min @ 60 Hz),
++    // loop_frames = 150_000 (> u16::MAX), and 400 segments (> u8::MAX).
++    let seg_count: u16 = 400;
++    let period_frames: u32 = 120_000;
++    let delay_frames: u32 = 70_000;
++    let loop_frames: u32 = 200_000;
++    let mut bin = Vec::new();
++    bin.extend_from_slice(&st::MAGIC.to_le_bytes());
++    bin.extend_from_slice(&st::VERSION_WIDE.to_le_bytes());
++    bin.extend_from_slice(&1u16.to_le_bytes()); // style_count
++    bin.extend_from_slice(&1u16.to_le_bytes()); // anim_count
++    bin.extend_from_slice(&0u16.to_le_bytes()); // reserved
++    // Style 0: HAS_ANIMATION only
++    bin.push(st::HAS_ANIMATION);
++    bin.push(1); // anim ref count
++    bin.extend_from_slice(&loop_frames.to_le_bytes());
++    bin.extend_from_slice(&0u16.to_le_bytes()); // anim id 0
++    // Anim 0 header (v3 = 12 bytes)
++    bin.extend_from_slice(&delay_frames.to_le_bytes());
++    bin.extend_from_slice(&period_frames.to_le_bytes());
++    bin.extend_from_slice(&1u16.to_le_bytes()); // iterations
++    bin.push(st::ANIM_FILL_BACKWARDS | st::ANIM_FILL_FORWARDS);
++    bin.push(1); // track_count
++    // Track 0 (v3 header = 3 bytes)
++    bin.push(spec::prop::TRANSLATE_X);
++    bin.extend_from_slice(&seg_count.to_le_bytes());
++    for i in 0..seg_count as u32 {
++        let t0 = i * 300;
++        let t1 = t0 + 200; // 100-tick hold gap between segments
++        let from = (i as f32 * 10.0).to_bits();
++        let to = ((i + 1) as f32 * 10.0).to_bits();
++        bin.extend_from_slice(&t0.to_le_bytes());
++        bin.extend_from_slice(&t1.to_le_bytes());
++        bin.extend_from_slice(&from.to_le_bytes());
++        bin.extend_from_slice(&to.to_le_bytes());
++        bin.push(LINEAR);
++        bin.push(0);
++    }
++    let parsed = crate::style::StyleTable::parse(&bin).expect("v3 style table must parse");
++    assert_eq!(parsed.records[0].animation.as_ref().unwrap().loop_frames, loop_frames);
++    let tl = &parsed.anims[0];
++    assert_eq!(tl.delay_frames, delay_frames);
++    assert_eq!(tl.period_frames, period_frames);
++    assert_eq!(tl.tracks[0].segments.len(), 400);
++    // Midpoint of segment 300 (t0 = 90_000, t1 = 90_200 -> lt = 90_100 => 3005.0)
++    let mid = f32::from_bits(crate::anim::sample_track(&tl.tracks[0], 90_100, false));
++    assert!((mid - 3005.0).abs() < 1e-3, "mid={mid}");
++    // Gap after segment 300 (lt = 90_250 => holds segment 300's `to` = 3010.0)
++    let gap = f32::from_bits(crate::anim::sample_track(&tl.tracks[0], 90_250, false));
++    assert!((gap - 3010.0).abs() < 1e-3, "gap={gap}");
++    // Shutter at clock = delay_frames + 90_100 + 1/2
++    let sh = f32::from_bits(
++        crate::shutter::sampled(tl, loop_frames, &tl.tracks[0], delay_frames + 90_100, 1, 2).unwrap(),
++    );
++    assert!((sh - 3005.025).abs() < 1e-2, "shutter={sh}");
++}
+diff --git a/framework/compiler/animation.ts b/framework/compiler/animation.ts
+index 76a48017..24e53d25 100644
+--- a/framework/compiler/animation.ts
++++ b/framework/compiler/animation.ts
+@@ -591,9 +591,9 @@ function bakeEntry(sh: ShorthandEntry, where: string): AnimTimeline {
+   const mentions = decomposeKeyframes(sh.name, frames);
+   if (mentions.size === 0) err(`${where}: keyframes \`${sh.name}\` animate nothing.`);
+   const periodFrames = Math.max(1, msToFrames(sh.durMs));
+-  if (periodFrames > 0xffff) err(`${where}: duration too long (max ~18 min).`);
++  if (periodFrames > 0x7fff_ffff) err(`${where}: duration too long.`);
+   const delayFrames = msToFrames(sh.delayMs);
+-  if (delayFrames > 0xffff) err(`${where}: delay too long.`);
++  if (delayFrames > 0x7fff_ffff) err(`${where}: delay too long.`);
+   const easing = sh.reverse ? reverseEasing(sh.easing) : sh.easing;
+ 
+   const tracks: AnimTrack[] = [];
+@@ -655,7 +655,7 @@ export function loopToFrames(loop: string | number, where: string): number {
+   const ms = typeof loop === "number" ? loop : parseTime(String(loop).trim());
+   if (ms === null || ms <= 0) err(`${where}: bad loop period \`${loop}\`.`);
+   const frames = msToFrames(ms);
+-  if (frames < 1 || frames > 0xffff) err(`${where}: loop period out of range.`);
++  if (frames < 1 || frames > 0x7fff_ffff) err(`${where}: loop period out of range.`);
+   return frames;
+ }
+ 

@@ -205,7 +205,7 @@ describe("parseSidecar — root rules", () => {
 
   test("durationFrames upper bound", () => {
     expectReject(
-      { ...minimal, durationFrames: 216_001 },
+      { ...minimal, durationFrames: 5_184_001 },
       "sidecar.durationFrames.outOfRange",
       "/durationFrames",
     );

@@ -1,0 +1,267 @@
+From: Hajibang Engine Upgrade <engine@hajibang.com>
+Subject: [PATCH 0042] tex_quad 1:1 opaque RGBA8888 scanline fast path
+
+Compute `opaque: bool` once at texture upload (true iff PSM_8888 and every
+texel has alpha == 255) and add `RenderTarget::blit_opaque_rgba_row` so
+RgbaTarget::<false> and PremultipliedTarget copy contiguous 1:1 unmodulated
+texel rows directly via `copy_from_slice` (compiling to wasm bulk memory.copy).
+
+Masked, painted, RGB565, ARGB, modulated, scaled, and translucent draws keep
+the existing per-pixel path. Byte-identical by construction, verified against
+`tex_quad_per_pixel` for full quads, clipped quads, and 1:1 inset-UV tiles.
+
+diff --git a/engine/core/src/draw.rs b/engine/core/src/draw.rs
+index c1a559b2..80d13743 100644
+--- a/engine/core/src/draw.rs
++++ b/engine/core/src/draw.rs
+@@ -593,7 +593,7 @@ pub(crate) fn glyph_page(
+         for (a, color) in colors.iter_mut().enumerate() { *color = 0x00ff_ffff | ((a as u32) << 24); }
+         let handle = crate::tex_alloc(textures, free, crate::Texture {
+             data, byte_len, w: width, h: height, psm: spec::psm::PSM_T8,
+-            palette: Some(palette), linear: true, revision: 0,
++            palette: Some(palette), linear: true, opaque: false, revision: 0,
+         });
+         if handle < 0 { return None; }
+         cache.glyphs.push(GlyphPage { slot: atlas.slot, revision, page, handle, width, height });
+@@ -691,6 +691,7 @@ fn disc_texture(
+             // collapses to the nearest texel, so golden-pinned output is
+             // byte-identical.
+             linear: true,
++            opaque: false,
+             revision: 0,
+         },
+     );
+@@ -2590,7 +2591,7 @@ impl<'a> Walker<'a> {
+         }
+         let handle = crate::tex_alloc(self.textures, self.tex_free, crate::Texture {
+             data, byte_len: (tw * th * 4) as usize, w: tw, h: th,
+-            psm: spec::psm::PSM_8888, palette: None, linear: true, revision: 0,
++            psm: spec::psm::PSM_8888, palette: None, linear: true, opaque: false, revision: 0,
+         });
+         if handle < 0 { return None; }
+         self.paint_cache.borders.push((key, handle));
+diff --git a/engine/core/src/lib.rs b/engine/core/src/lib.rs
+index e6a77548..2da8f964 100644
+--- a/engine/core/src/lib.rs
++++ b/engine/core/src/lib.rs
+@@ -103,6 +103,10 @@ pub struct Texture {
+     /// Sample with bilinear filtering (spec::img::FLAG_LINEAR). Pure sampling
+     /// hint for backends — the pixel bytes are identical either way.
+     pub linear: bool,
++    /// True iff `psm == PSM_8888` and every texel has alpha == 255.
++    /// Computed once at upload so 1:1 unmodulated `tex_quad` rows can copy
++    /// directly without per-pixel alpha blending.
++    pub opaque: bool,
+     /// Changes only when this live texture's bytes are overwritten in place.
+     ///
+     /// Generation-tagged handles catch free/reuse, while this revision lets
+@@ -134,6 +138,7 @@ impl Texture {
+             psm: self.psm,
+             palette: self.palette(),
+             linear: self.linear,
++            opaque: self.opaque,
+         }
+     }
+ }
+@@ -151,6 +156,8 @@ pub struct TexView<'a> {
+     pub palette: Option<&'a [u8]>,
+     /// Bilinear sampling hint (spec::img::FLAG_LINEAR); nearest otherwise.
+     pub linear: bool,
++    /// True iff `psm == PSM_8888` and every texel has alpha == 255.
++    pub opaque: bool,
+ }
+ 
+ /// One texture slot. `gen` tags outstanding handles (bumped on free, so a
+@@ -1041,6 +1048,14 @@ impl Ui {
+             }
+             copy_aligned(stream, byte_len)
+         };
++        let opaque = if psm == spec::psm::PSM_8888 {
++            let bytes = unsafe {
++                core::slice::from_raw_parts(chunks.as_ptr() as *const u8, byte_len)
++            };
++            bytes.chunks_exact(4).all(|px| px[3] == 255)
++        } else {
++            false
++        };
+         let tex = Texture {
+             data: chunks,
+             byte_len,
+@@ -1049,6 +1064,7 @@ impl Ui {
+             psm,
+             palette,
+             linear: flags & spec::img::FLAG_LINEAR != 0,
++            opaque,
+             revision: 0,
+         };
+         let handle = tex_alloc(&mut self.textures, &mut self.tex_free, tex);
+diff --git a/engine/core/src/raster.rs b/engine/core/src/raster.rs
+index 4572ea87..8474bed4 100644
+--- a/engine/core/src/raster.rs
++++ b/engine/core/src/raster.rs
+@@ -152,6 +152,15 @@ trait RenderTarget {
+     fn blend(&mut self, offset: usize, r: u32, g: u32, b: u32, a: u32);
+     fn fill_opaque(&mut self, start: usize, len: usize, r: u32, g: u32, b: u32);
+ 
++    /// Fast-path copy of an opaque RGBA8888 scanline (`src_rgba.len() == px * 4`,
++    /// every alpha == 255) directly into `dst_start..dst_start + px`.
++    /// Returns `true` if handled; default returns `false` so masked/painted/RGB565
++    /// targets fall back to per-pixel `blend()`.
++    #[inline]
++    fn blit_opaque_rgba_row(&mut self, _dst_start: usize, _src_rgba: &[u8]) -> bool {
++        false
++    }
++
+     /// MASK_PUSH support (pocket-motion patch 0013). A plain target accepts
+     /// none: the dispatch loop wraps it in a `Masked` for the span up to the
+     /// matching MASK_POP. `Masked` accepts, multiplies the new level into
+@@ -252,6 +261,16 @@ impl<const ARGB: bool> RenderTarget for RgbaTarget<'_, ARGB> {
+         fill_opaque_span::<ARGB>(&mut self.bytes[byte_start..byte_start + len * 4], r, g, b);
+     }
+ 
++    #[inline]
++    fn blit_opaque_rgba_row(&mut self, dst_start: usize, src_rgba: &[u8]) -> bool {
++        if ARGB {
++            return false;
++        }
++        let byte_start = dst_start * 4;
++        self.bytes[byte_start..byte_start + src_rgba.len()].copy_from_slice(src_rgba);
++        true
++    }
++
+     #[inline]
+     fn fill_clear(&mut self, start: usize, len: usize) {
+         let byte_start = start * 4;
+@@ -317,6 +336,13 @@ impl RenderTarget for PremultipliedTarget<'_> {
+         fill_opaque_span::<false>(&mut self.bytes[byte_start..byte_start + len * 4], r, g, b);
+     }
+ 
++    #[inline]
++    fn blit_opaque_rgba_row(&mut self, dst_start: usize, src_rgba: &[u8]) -> bool {
++        let byte_start = dst_start * 4;
++        self.bytes[byte_start..byte_start + src_rgba.len()].copy_from_slice(src_rgba);
++        true
++    }
++
+     /// The clear of this target is transparent: nothing is covered yet.
+     #[inline]
+     fn fill_clear(&mut self, start: usize, len: usize) {
+@@ -3137,9 +3163,37 @@ fn tex_quad<T: RenderTarget>(
+         .collect();
+     let tw = view.w as usize;
+     let rgba8888 = view.psm == spec::psm::PSM_8888;
++    // Fast path for unmodulated, fully-opaque RGBA8888 textures drawn at exact
++    // 1:1 texel alignment (covers 1:1 Image cards, B-roll plates, and 1:1
++    // FootageLayer tiles with inset UVs): every column tap sits on a consecutive
++    // texel centre with f == 0, so a row with row.f == 0 is a direct memcpy.
++    let fast_row_src_x = if identity && view.opaque && !cols.is_empty() {
++        let sx0 = cols[0].i0;
++        let contiguous = cols
++            .iter()
++            .enumerate()
++            .all(|(k, t)| t.f == 0 && t.i0 == sx0 + k as u32);
++        contiguous.then_some(sx0 as usize)
++    } else {
++        None
++    };
+     for py in c.y0..c.y1 {
+         let row = axis(view.h, v0 + (v1 - v0) * ((py - y) as f32 + 0.5) * inv_h);
+         let line = py * stride;
++        if let Some(sx0) = fast_row_src_x {
++            if row.f == 0 {
++                let src_off = (row.i0 as usize * tw + sx0) * 4;
++                let src_len = cols.len() * 4;
++                if src_off + src_len <= view.pixels.len()
++                    && target.blit_opaque_rgba_row(
++                        (line + c.x0) as usize,
++                        &view.pixels[src_off..src_off + src_len],
++                    )
++                {
++                    continue;
++                }
++            }
++        }
+         for (px, &col) in (c.x0..c.x1).zip(cols.iter()) {
+             let sample = if col.f == 0 && row.f == 0 {
+                 // A tap on a texel centre is that texel (`lerp8(a, b, 0)` is
+@@ -4094,4 +4148,68 @@ mod tests {
+         // Most draws reach the ground; a comparison of two no-ops proves nothing.
+         assert!(painted * 4 >= compared * 3, "only {painted} of {compared} draws painted anything");
+     }
++
++    #[test]
++    fn tex_quad_opaque_fast_path_matches_per_pixel_reference() {
++        let mut ui = crate::Ui::new();
++        let (tw, th) = (18i32, 14i32);
++        let mut opaque_px = Vec::with_capacity((tw * th * 4) as usize);
++        for i in 0..(tw * th) as usize {
++            opaque_px.push(((i * 37) % 256) as u8);
++            opaque_px.push(((i * 73 + 11) % 256) as u8);
++            opaque_px.push(((i * 19 + 5) % 256) as u8);
++            opaque_px.push(255);
++        }
++        let h_nearest = ui.upload_texture_flags(&opaque_px, tw as u32, th as u32, spec::psm::PSM_8888, 0);
++        let h_linear = ui.upload_texture_flags(
++            &opaque_px,
++            tw as u32,
++            th as u32,
++            spec::psm::PSM_8888,
++            spec::img::FLAG_LINEAR,
++        );
++        assert!(ui.texture(h_nearest).unwrap().opaque);
++        assert!(ui.texture(h_linear).unwrap().opaque);
++
++        // One pixel with alpha 254 must disable the opaque flag.
++        let mut semi_px = opaque_px.clone();
++        semi_px[3] = 254;
++        let h_semi = ui.upload_texture_flags(&semi_px, tw as u32, th as u32, spec::psm::PSM_8888, 0);
++        assert!(!ui.texture(h_semi).unwrap().opaque);
++
++        let (fw, fh) = (32i32, 24i32);
++        let cases = [
++            // full 1:1
++            (0i16, 0i16, tw as u16, th as u16, 0.0f32, 0.0f32, 1.0f32, 1.0f32),
++            // clipped negative offset 1:1
++            (-4, -3, tw as u16, th as u16, 0.0, 0.0, 1.0, 1.0),
++            // 1:1 inset tile UV (like FootageLayer with 1px bleed on each edge)
++            (5, 3, (tw - 2) as u16, (th - 2) as u16, 1.0 / tw as f32, 1.0 / th as f32, (tw - 1) as f32 / tw as f32, (th - 1) as f32 / th as f32),
++        ];
++        let clip = Clip { x0: 0, y0: 0, x1: fw, y1: fh };
++        for handle in [h_nearest, h_linear, h_semi] {
++            for &(qx, qy, qw, qh, u0, v0, u1, v1) in &cases {
++                let p = [
++                    handle as u32,
++                    xy_word(qx, qy),
++                    wh_word(qw, qh),
++                    u0.to_bits(),
++                    v0.to_bits(),
++                    u1.to_bits(),
++                    v1.to_bits(),
++                    0xffff_ffff,
++                ];
++                let ground: Vec<u8> = (0..fw * fh * 4).map(|i| (i * 13 % 240) as u8).collect();
++                let (mut want, mut got) = (ground.clone(), ground.clone());
++                tex_quad_per_pixel(&ui, &mut RgbaTarget::<false> { bytes: &mut want }, fw, 1, clip, &p);
++                tex_quad(&ui, &mut RgbaTarget::<false> { bytes: &mut got }, fw, 1, clip, &p);
++                assert_eq!(want, got, "RgbaTarget mismatch for handle {handle} at {qx},{qy}");
++
++                let (mut want_p, mut got_p) = (ground.clone(), ground);
++                tex_quad_per_pixel(&ui, &mut PremultipliedTarget { bytes: &mut want_p }, fw, 1, clip, &p);
++                tex_quad(&ui, &mut PremultipliedTarget { bytes: &mut got_p }, fw, 1, clip, &p);
++                assert_eq!(want_p, got_p, "PremultipliedTarget mismatch for handle {handle} at {qx},{qy}");
++            }
++        }
++    }
+ }
+diff --git a/engine/ui-cabi/src/gl/mod.rs b/engine/ui-cabi/src/gl/mod.rs
+index f6f2bfde..982bb596 100644
+--- a/engine/ui-cabi/src/gl/mod.rs
++++ b/engine/ui-cabi/src/gl/mod.rs
+@@ -1087,6 +1087,7 @@ mod tests {
+             psm,
+             palette,
+             linear: false,
++            opaque: false,
+         }
+     }
+ 

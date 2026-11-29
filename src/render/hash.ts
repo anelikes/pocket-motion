@@ -38,10 +38,11 @@ export type FrameHash = string;
  * a guarantee. Use `--hash fast` when the output is the video; leave the
  * default when the output is the number.
  */
-export type HashAlgorithm = "fast" | "sha256";
+export type HashAlgorithm = "fast" | "sha256" | "none";
 
-/** Hash of one RGBA frame, lowercase hex. */
+/** Hash of one RGBA frame, lowercase hex (`""` when `algorithm === "none"`). */
 export function hashFrame(rgba: Uint8Array, algorithm: HashAlgorithm = "sha256"): FrameHash {
+  if (algorithm === "none") return "";
   if (algorithm === "sha256") {
     return new Bun.CryptoHasher("sha256").update(rgba).digest("hex");
   }
@@ -63,11 +64,13 @@ export class FrameHashSequence {
   }
 
   push(rgba: Uint8Array): FrameHash {
+    if (this.algorithm === "none") return "";
     return this.pushHash(hashFrame(rgba, this.algorithm));
   }
 
   /** Append an already-computed hash — the parallel driver stitches worker output. */
   pushHash(h: FrameHash): FrameHash {
+    if (this.algorithm === "none") return "";
     this.#hashes.push(h);
     this.#rolling.update(h);
     return h;
@@ -77,8 +80,9 @@ export class FrameHashSequence {
     return this.#hashes;
   }
 
-  /** Identity of the whole sequence. */
+  /** Identity of the whole sequence (`""` when `algorithm === "none"`). */
   digest(): FrameHash {
+    if (this.algorithm === "none") return "";
     return new Bun.CryptoHasher("sha256")
       .update(this.#hashes.join("\n"))
       .digest("hex");

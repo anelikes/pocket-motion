@@ -17,6 +17,11 @@ import type { SidecarShutter } from "../../manifest/sidecar.ts";
 import { describeShutter, pocketjsRoot } from "../../runtime/boot.ts";
 import { framesToMs, mixGraph, soundDeclared } from "../../sound/mix.ts";
 import { muxSound } from "../../sound/mux.ts";
+import {
+  fromSidecarSound,
+  muxSoundWindowed,
+  shouldUseWindowedMix,
+} from "../../sound/windowed.ts";
 import { probeSoundDurations, resolveSound } from "../../sound/resolve.ts";
 import {
   UsageError,
@@ -315,13 +320,19 @@ export async function run(options: RenderOptions): Promise<CommandResult> {
         };
       }
       const probed = await probeSoundDurations(resolved.elements);
-      const graph = mixGraph(c.sidecar.sound, probed, c.fps, c.durationFrames);
-      const mixed = await muxSound({
-        videoPath: payload.outputPath,
-        outputPath: payload.outputPath,
-        graph,
-        durationSec: framesToMs(c.durationFrames, c.fps) / 1000,
-      });
+      const durationSec = framesToMs(c.durationFrames, c.fps) / 1000;
+      const mixed = shouldUseWindowedMix(c.sidecar.sound, durationSec)
+        ? await muxSoundWindowed({
+            videoPath: payload.outputPath,
+            outputPath: payload.outputPath,
+            input: fromSidecarSound(c.sidecar.sound, probed, c.fps, c.durationFrames),
+          })
+        : await muxSound({
+            videoPath: payload.outputPath,
+            outputPath: payload.outputPath,
+            graph: mixGraph(c.sidecar.sound, probed, c.fps, c.durationFrames),
+            durationSec,
+          });
       payload.sound = {
         sha256: mixed.sha256,
         bytes: mixed.bytes,

@@ -13,8 +13,8 @@
  * Three limits of the format are enforced here rather than discovered in a
  * render, each because a generator in this tree once hit it:
  *
- *   - a track holds at most 255 segments, so `prop` and `El.entry` refuse
- *     more than 250 keys instead of letting the build fail later;
+ *   - a v3 track holds at most 65,535 segments, so `prop` and `El.entry`
+ *     refuse more than `MAX_KEYS` (65,000) keys instead of failing at bake time;
  *   - `step` keys `t - 1` and `t` for every change, so changes on the same or
  *     a decreasing tick cross their keys and bake as a ramp from tick 0 —
  *     refused;
@@ -72,8 +72,8 @@ const r3 = (v: number) => (Math.abs(v) < 1e-6 ? 0 : Math.round(v * 1000) / 1000)
 
 export type Stops = Record<string, Record<string, string>>;
 
-/** The largest key count a single track is given; the baker's limit is 255 segments. */
-export const MAX_KEYS = 250;
+/** The largest key count a single track is given; v3 styles.bin holds up to 65,535 segments. */
+export const MAX_KEYS = 65_000;
 /**
  * Ticks between the keys of a move. Two: a one-tick segment is how a cut is
  * written (`set`), and a declared shutter (patches/0034) never blurs across
@@ -92,7 +92,8 @@ export class Reg {
   ) {}
 
   pct(t: number): string {
-    return `${((Math.max(0, Math.min(this.ticks, t)) * 100) / this.ticks).toFixed(4)}%`;
+    const decimals = this.ticks > 50_000 ? 6 : 4;
+    return `${((Math.max(0, Math.min(this.ticks, t)) * 100) / this.ticks).toFixed(decimals)}%`;
   }
 
   /** A whole-film keyframe set, eased per segment by `easing`. Returns the comma-list entry. */
@@ -136,7 +137,7 @@ export class Reg {
     const late = keys.find(([t]) => t > this.ticks);
     if (late) throw new Error(`Reg.prop(${prop}): a key at tick ${late[0]}, past the film's ${this.ticks}; it would ramp the whole film toward its value`);
     const sorted = [...keys].sort((a, b) => a[0] - b[0]);
-    if (sorted.length > MAX_KEYS) throw new Error(`Reg.prop(${prop}): ${sorted.length} keys; a track holds at most 255 segments — sample more coarsely`);
+    if (sorted.length > MAX_KEYS) throw new Error(`Reg.prop(${prop}): ${sorted.length} keys; a track holds at most 65535 segments — sample more coarsely`);
     const stops: Stops = {};
     stops["0%"] = { [prop]: sorted[0]![1] };
     for (const [t, v] of sorted) stops[this.pct(t)] = { [prop]: v };
@@ -165,7 +166,8 @@ export class Reg {
 
   /** Opacity 1 on ticks [a, b) of every `period` ticks, from tick 0 on: a looping animation name. */
   cycle(a: number, b: number, period: number): string {
-    const q = (t: number) => `${((t * 100) / period).toFixed(4)}%`;
+    const decimals = period > 50_000 ? 6 : 4;
+    const q = (t: number) => `${((t * 100) / period).toFixed(decimals)}%`;
     const st: Stops = {};
     st["0%"] = { opacity: a === 0 ? "1" : "0" };
     if (a > 0) {
@@ -302,7 +304,7 @@ export class El {
       stops[this.reg.pct(row.t)] = row.v;
       prev = sig;
     });
-    if (Object.keys(stops).length > MAX_KEYS) throw new Error(`El: ${Object.keys(stops).length} keys; a track holds at most 255 segments`);
+    if (Object.keys(stops).length > MAX_KEYS) throw new Error(`El: ${Object.keys(stops).length} keys; a track holds at most 65535 segments`);
     return this.reg.film(stops);
   }
 

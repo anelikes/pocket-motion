@@ -73,9 +73,10 @@ describe("El", () => {
   });
 
   test("entry refuses a track the baker cannot hold", () => {
-    const el = new El(reg(), { x: 0, y: 0, w: 10, h: 10 });
-    el.to(0, 599, { cx: 1000 }, (u) => u * u);
-    expect(() => el.entry()).toThrow(/255 segments/);
+    const bigReg = new Reg(MAX_KEYS * 2 + 200, (MAX_KEYS * 2 + 200) * 16);
+    const el = new El(bigReg, { x: 0, y: 0, w: 10, h: 10 });
+    el.to(0, MAX_KEYS * 2 + 100, { cx: 100000 }, (u) => u);
+    expect(() => el.entry()).toThrow(/65535 segments/);
   });
 });
 
@@ -101,9 +102,20 @@ describe("Reg", () => {
   });
 
   test("prop refuses more keys than a track holds", () => {
+    const bigReg = new Reg(MAX_KEYS + 10, (MAX_KEYS + 10) * 16);
     const keys = Array.from({ length: MAX_KEYS + 1 }, (_, i) => [i, String(i)] as [number, string]);
-    expect(() => reg().prop("opacity", keys)).toThrow(/255 segments/);
-    expect(() => reg().prop("opacity", keys.slice(0, MAX_KEYS))).not.toThrow();
+    expect(() => bigReg.prop("opacity", keys)).toThrow(/65535 segments/);
+    expect(() => bigReg.prop("opacity", keys.slice(0, MAX_KEYS))).not.toThrow();
+  });
+
+  test("pct preserves single-tick resolution on multi-hour films", () => {
+    const ticks = 1_080_000; // 5 hours @ 60 fps
+    const r = new Reg(ticks, Math.round((ticks * 1000) / 60));
+    const a = r.pct(540_000);
+    const b = r.pct(540_001);
+    expect(a).not.toBe(b);
+    expect(Math.round((parseFloat(a) / 100) * ticks)).toBe(540_000);
+    expect(Math.round((parseFloat(b) / 100) * ticks)).toBe(540_001);
   });
 });
 
