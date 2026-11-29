@@ -134,7 +134,10 @@ try {
       ? (frame) => {
           for (const { layer, bind } of activeFootage) {
             if (frame >= bind.startFrame && frame < bind.endFrame) {
-              layer.present(bind.sourceFrame + (frame - bind.startFrame));
+              const srcFps = bind.manifest.fps > 0 ? bind.manifest.fps : job.hz;
+              const clipFrames = Math.max(1, bind.manifest.frames || 1);
+              const rel = Math.floor(((frame - bind.startFrame) * srcFps) / job.hz);
+              layer.present((bind.sourceFrame + rel) % clipFrames);
             }
           }
           for (const still of activeStills) {
